@@ -47,7 +47,7 @@ ytgrab is a Node.js YouTube downloader ported from yt-dlp. It mirrors yt-dlp's P
 ## Requirements
 
 - Node.js 18+
-- FFmpeg (optional, required for audio extraction and format conversion)
+- FFmpeg (required to merge separate HLS audio and video, extract audio, and convert formats)
 - TypeScript 5.4+
 
 ## Publishing

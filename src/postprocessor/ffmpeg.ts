@@ -10,7 +10,7 @@ import * as path from 'node:path';
 import { PostProcessor } from './common.js';
 import type { InfoDict } from '../types.js';
 
-function findFFmpeg(customPath?: string): string | null {
+export function findFFmpeg(customPath?: string): string | null {
   if (customPath) {
     if (fs.existsSync(customPath)) return customPath;
   }

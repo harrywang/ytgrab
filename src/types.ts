@@ -4,6 +4,8 @@ export interface VideoFormat {
   ext: string;
   url: string;
   manifest_url?: string;
+  /** Separate HLS audio playlist to merge with `url` (needs FFmpeg). */
+  audio_url?: string;
   protocol?: string;
   width?: number;
   height?: number;

@@ -61,6 +61,21 @@ const INNERTUBE_CLIENTS: Record<string, InnertubeClient> = {
     INNERTUBE_CONTEXT_CLIENT_NAME: 56,
     SUPPORTS_COOKIES: true,
   },
+  visionos: {
+    INNERTUBE_CONTEXT: {
+      client: {
+        clientName: 'VISIONOS',
+        clientVersion: '1.02',
+        deviceMake: 'Apple',
+        deviceModel: 'RealityDevice17,1',
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+        osName: 'visionOS',
+        osVersion: '26.5.23O471',
+      },
+    },
+    INNERTUBE_CONTEXT_CLIENT_NAME: 101,
+    REQUIRE_JS_PLAYER: false,
+  },
   android_vr: {
     INNERTUBE_CONTEXT: {
       client: {
@@ -174,7 +189,7 @@ export class YoutubeIE extends InfoExtractor {
 
   readonly _VALID_URL = /^(?:https?:\/\/)?(?:(?:www|m|music)\.)?(?:youtube\.com\/(?:watch\?.*?v=|embed\/|v\/|shorts\/|live\/)|youtu\.be\/)([0-9A-Za-z_-]{11})/;
 
-  private _defaultClients: string[] = ['android_vr', 'web_safari'];
+  private _defaultClients: string[] = ['visionos', 'web_safari'];
 
   protected async _realExtract(url: string, match: RegExpMatchArray): Promise<InfoDict> {
     const videoId = match[1];
@@ -197,6 +212,10 @@ export class YoutubeIE extends InfoExtractor {
     } catch (err) {
       this._warn(`Failed to download webpage: ${(err as Error).message}`, videoId);
     }
+
+    // Without the page's visitor ID, YouTube answers many player API calls with
+    // "Sign in to confirm you're not a bot" and no stream URLs.
+    const visitorData = webpage ? this._extractVisitorData(webpage) : null;
 
     // Extract player URL and signatureTimestamp for API calls
     const earlyPlayerUrl: string | null = webpage ? extractPlayerUrl(webpage) : null;
@@ -223,7 +242,7 @@ export class YoutubeIE extends InfoExtractor {
       playerResponses.push({ response: playerResponse, clientName: 'web' });
     }
 
-    for (const clientName of this._defaultClients) {
+    const queryClient = async (clientName: string): Promise<void> => {
       try {
         const query: Record<string, unknown> = {
           videoId,
@@ -236,13 +255,22 @@ export class YoutubeIE extends InfoExtractor {
             },
           },
         };
-        const response = await this._callApi('player', videoId, clientName, query);
+        const response = await this._callApi('player', videoId, clientName, query, visitorData);
         if (response && typeof response === 'object') {
           playerResponses.push({ response: response as Record<string, unknown>, clientName });
         }
       } catch (err) {
         this._warn(`${clientName} client failed: ${(err as Error).message}`, videoId);
       }
+    };
+
+    for (const clientName of this._defaultClients) await queryClient(clientName);
+
+    // The visionos client is the only one serving complete streams without a
+    // proof-of-origin token. android_vr gets cut off after ~1 MB on many videos,
+    // so it is only worth asking when visionos returned nothing.
+    if (!playerResponses.some(p => p.clientName === 'visionos' && p.response.streamingData)) {
+      await queryClient('android_vr');
     }
 
     if (playerResponses.length === 0) {
@@ -286,7 +314,8 @@ export class YoutubeIE extends InfoExtractor {
     // Deduplicate formats
     const seenFormatIds = new Set<string>();
     const uniqueFormats = allFormats.filter(f => {
-      const key = `${f.format_id}-${f.height || 0}-${f.tbr || 0}-${f.url?.slice(0, 100)}`;
+      // Clients are queried in order of reliability, so keep the first HLS variant.
+      const key = f.format_id.startsWith('hls-') ? f.format_id : `${f.format_id}-${f.height || 0}-${f.tbr || 0}-${f.url?.slice(0, 100)}`;
       if (seenFormatIds.has(key)) return false;
       seenFormatIds.add(key);
       return true;
@@ -354,6 +383,7 @@ export class YoutubeIE extends InfoExtractor {
       chapters: chapters.length > 0 ? chapters : undefined,
       live_status: liveStatus,
       availability: videoDetails.availability,
+      unplayable_reason: this._unplayableReason(responses),
     };
 
     return result;
@@ -366,6 +396,7 @@ export class YoutubeIE extends InfoExtractor {
     videoId: string,
     clientName: string,
     query: Record<string, unknown>,
+    visitorData: string | null = null,
   ): Promise<unknown> {
     const client = INNERTUBE_CLIENTS[clientName];
     if (!client) {
@@ -377,6 +408,7 @@ export class YoutubeIE extends InfoExtractor {
         ...client.INNERTUBE_CONTEXT.client,
         hl: 'en',
         gl: 'US',
+        ...(visitorData ? { visitorData } : {}),
       },
     };
 
@@ -398,6 +430,7 @@ export class YoutubeIE extends InfoExtractor {
       'X-YouTube-Client-Version': String(client.INNERTUBE_CONTEXT.client.clientVersion),
       'Origin': `https://${host}`,
       'Referer': `https://${host}/`,
+      ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
       ...this._httpHeaders,
     };
 
@@ -418,6 +451,16 @@ export class YoutubeIE extends InfoExtractor {
   }
 
   // --- Extraction from webpage ---
+
+  private _extractVisitorData(webpage: string): string | null {
+    const match = webpage.match(/"(?:VISITOR_DATA|visitorData)"\s*:\s*("(?:[^"\\]|\\.)*")/);
+    if (!match) return null;
+    try {
+      return (JSON.parse(match[1]) as string) || null;
+    } catch {
+      return null;
+    }
+  }
 
   private _extractYtcfg(webpage: string, videoId: string): Record<string, unknown> {
     const match = webpage.match(/ytcfg\.set\s*\(\s*(\{[\s\S]*?\})\s*\)\s*;/);
@@ -748,51 +791,68 @@ export class YoutubeIE extends InfoExtractor {
         });
         const m3u8 = hlsResp.text();
         const lines = m3u8.split('\n');
-        const seenResolutions = new Set<string>();
+
+        // Some clients (e.g. visionos) serve audio as a separate rendition that
+        // has to be merged with the video; others mux it into the same segments.
+        const audioGroups = new Map<string, string>();
+        for (const line of lines) {
+          if (!line.startsWith('#EXT-X-MEDIA:') || !line.includes('TYPE=AUDIO')) continue;
+          const group = line.match(/GROUP-ID="([^"]+)"/)?.[1];
+          const uri = line.match(/URI="([^"]+)"/)?.[1];
+          if (group && uri && (!audioGroups.has(group) || line.includes('DEFAULT=YES'))) {
+            audioGroups.set(group, uri);
+          }
+        }
+
+        // One variant per resolution: H.264 for compatibility, then highest bitrate.
+        const variants = new Map<string, VideoFormat>();
+        const isAvc = (f: VideoFormat) => Boolean(f.vcodec?.startsWith('avc1'));
 
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i].trim();
-          if (line.startsWith('#EXT-X-STREAM-INF:')) {
-            const streamUrl = lines[i + 1]?.trim();
-            if (!streamUrl || streamUrl.startsWith('#')) continue;
+          if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
 
-            // Skip non-default audio tracks (dubbed audio)
-            if (line.includes('YT-EXT-AUDIO-CONTENT-ID')) continue;
+          const streamUrl = lines[i + 1]?.trim();
+          if (!streamUrl || streamUrl.startsWith('#')) continue;
 
-            const bwMatch = line.match(/BANDWIDTH=(\d+)/);
-            const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/);
-            const codecsMatch = line.match(/CODECS="([^"]+)"/);
+          // Skip non-default audio tracks (dubbed audio)
+          if (line.includes('YT-EXT-AUDIO-CONTENT-ID')) continue;
 
-            if (!resMatch) continue;
+          const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/);
+          if (!resMatch) continue;
 
-            const width = parseInt(resMatch[1]);
-            const height = parseInt(resMatch[2]);
-            const resKey = `${width}x${height}`;
+          const width = parseInt(resMatch[1]);
+          const height = parseInt(resMatch[2]);
+          const bandwidth = parseInt(line.match(/BANDWIDTH=(\d+)/)?.[1] ?? '0');
+          const codecs = (line.match(/CODECS="([^"]+)"/)?.[1] ?? '').split(',').map(c => c.trim());
+          const audioGroup = line.match(/AUDIO="([^"]+)"/)?.[1];
 
-            // Only keep one stream per resolution (default audio track)
-            if (seenResolutions.has(resKey)) continue;
-            seenResolutions.add(resKey);
+          const variant: VideoFormat = {
+            format_id: `hls-${height}p`,
+            url: streamUrl,
+            audio_url: audioGroup ? audioGroups.get(audioGroup) : undefined,
+            ext: 'mp4',
+            width,
+            height,
+            tbr: Math.round(bandwidth / 1000),
+            vcodec: codecs.find(c => /^(avc1|vp0?9|av01)/.test(c)),
+            acodec: codecs.find(c => /^(mp4a|opus)/.test(c)),
+            protocol: 'm3u8_native',
+            format_note: `${height}p HLS`,
+          };
 
-            const bandwidth = bwMatch ? parseInt(bwMatch[1]) : 0;
-            const codecs = codecsMatch ? codecsMatch[1] : '';
-            const codecParts = codecs.split(',').map(c => c.trim());
-            const vcodec = codecParts.find(c => c.startsWith('avc1') || c.startsWith('vp9') || c.startsWith('av01')) || undefined;
-            const acodec = codecParts.find(c => c.startsWith('mp4a') || c.startsWith('opus')) || undefined;
-
-            formats.push({
-              format_id: `hls-${height}p`,
-              url: streamUrl,
-              ext: 'mp4',
-              width,
-              height,
-              tbr: Math.round(bandwidth / 1000),
-              vcodec: vcodec || undefined,
-              acodec: acodec || undefined,
-              protocol: 'm3u8_native',
-              format_note: `${height}p HLS`,
-            });
+          const key = `${width}x${height}`;
+          const current = variants.get(key);
+          if (
+            !current ||
+            (isAvc(variant) && !isAvc(current)) ||
+            (isAvc(variant) === isAvc(current) && (variant.tbr || 0) > (current.tbr || 0))
+          ) {
+            variants.set(key, variant);
           }
         }
+
+        formats.push(...variants.values());
       } catch {
         // Fallback: keep raw manifest URL
         formats.push({
@@ -923,7 +983,7 @@ export class YoutubeIE extends InfoExtractor {
 
           for (const fmt of ['vtt', 'srt'] as const) {
             const transUrl = new URL(baseUrl);
-            transUrl.searchParams.set('fmt', fmt === 'srt' ? 'srv3' : fmt);
+            transUrl.searchParams.set('fmt', fmt);
             transUrl.searchParams.set('tlang', tlCode);
             transUrl.searchParams.delete('exp');
             transUrl.searchParams.delete('xosf');
@@ -1079,6 +1139,17 @@ export class YoutubeIE extends InfoExtractor {
   }
 
   // --- Playability check ---
+
+  /** YouTube's own explanation from any client that refused to serve the video. */
+  private _unplayableReason(playerResponses: Record<string, unknown>[]): string | undefined {
+    for (const pr of playerResponses) {
+      const ps = pr.playabilityStatus as Record<string, unknown> | undefined;
+      const status = strOrNone(ps?.status);
+      const reason = strOrNone(ps?.reason);
+      if (status && status !== 'OK' && reason) return reason;
+    }
+    return undefined;
+  }
 
   private _checkPlayability(
     playerResponses: Record<string, unknown>[],

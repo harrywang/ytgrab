@@ -165,8 +165,8 @@ export class YtGrab {
 
   async processInfo(info: InfoDict): Promise<void> {
     if (!info.formats || info.formats.length === 0) {
-      this.toScreen(`[ytgrab] ${info.id}: No formats available`);
-      return;
+      const reason = info.unplayable_reason as string | undefined;
+      throw new ExtractorError(reason || 'YouTube returned no downloadable formats for this video');
     }
 
     // List formats if requested
@@ -224,6 +224,7 @@ export class YtGrab {
     const infoForDownload: InfoDict = {
       ...info,
       url: selectedFormat.url,
+      audio_url: selectedFormat.audio_url,
       http_headers: selectedFormat.http_headers,
     };
 
@@ -258,10 +259,21 @@ export class YtGrab {
     const available = formats.filter(f => f.url);
     if (available.length === 0) return null;
 
+    // Adaptive formats are video-only, so prefer ones that come with sound.
+    // Among equals prefer HLS: YouTube often refuses the direct muxed stream.
+    const isHls = (f: VideoFormat) => (f.protocol?.startsWith('m3u8') ? 1 : 0);
+    const withSound = available.filter(
+      f => f.vcodec && f.vcodec !== 'none' && f.acodec && f.acodec !== 'none',
+    );
+
     switch (formatSpec) {
       case 'best':
       case 'bestvideo+bestaudio':
-        return available[available.length - 1]; // Already sorted
+        return (
+          [...withSound]
+            .sort((a, b) => (a.height || 0) - (b.height || 0) || isHls(a) - isHls(b))
+            .pop() || available[available.length - 1]
+        );
 
       case 'worst':
         return available[0];
@@ -288,10 +300,14 @@ export class YtGrab {
         if (heightMatch) {
           const targetHeight = parseInt(heightMatch[1]);
           // Find closest format with video
-          const withVideo = available.filter(f => f.height && f.vcodec !== 'none');
+          const withHeight = withSound.filter(f => f.height);
+          const withVideo = withHeight.length > 0
+            ? withHeight
+            : available.filter(f => f.height && f.vcodec !== 'none');
           if (withVideo.length > 0) {
             withVideo.sort((a, b) =>
-              Math.abs((a.height || 0) - targetHeight) - Math.abs((b.height || 0) - targetHeight)
+              Math.abs((a.height || 0) - targetHeight) - Math.abs((b.height || 0) - targetHeight) ||
+              isHls(b) - isHls(a)
             );
             return withVideo[0];
           }
@@ -360,36 +376,20 @@ export class YtGrab {
     const subtitleFiles: string[] = [];
 
     for (const [lang, subs] of Object.entries(subsToDownload)) {
-      // Find the preferred format
-      const sub = subs.find(s => s.ext === format) || subs[0];
-      if (!sub?.url) continue;
+      // Each player client lists its own link to the same track, and some of them
+      // are dead, so keep every candidate in the preferred format.
+      const ext = (subs.find(s => s.ext === format) || subs[0])?.ext;
+      const candidates = subs.filter(s => s.ext === ext && s.url);
+      if (candidates.length === 0) continue;
 
-      const subPath = filename.replace(/\.[^.]+$/, `.${lang}.${sub.ext}`);
-      this.toScreen(`[info] Downloading subtitles: ${lang} (${sub.ext})`);
+      const subPath = filename.replace(/\.[^.]+$/, `.${lang}.${ext}`);
+      this.toScreen(`[info] Downloading subtitles: ${lang} (${ext})`);
 
       try {
         const subDir = path.dirname(subPath);
         if (!fs.existsSync(subDir)) fs.mkdirSync(subDir, { recursive: true });
 
-        // Use got-scraping for subtitle downloads (handles TLS fingerprinting)
-        let subContent: string = '';
-        try {
-          const { gotScraping } = await import('got-scraping');
-          const subResp = await gotScraping({
-            url: sub.url,
-            headerGeneratorOptions: {
-              browsers: [{ name: 'chrome', minVersion: 120 }],
-              locales: ['en-US'],
-              operatingSystems: ['windows'],
-            },
-          });
-          subContent = subResp.body;
-        } catch {
-          // Fallback to Node.js HTTP
-          const resp = await makeRequest(sub.url);
-          subContent = resp.text();
-        }
-
+        const subContent = await this._fetchSubtitle(candidates.map(s => s.url));
         fs.writeFileSync(subPath, subContent, 'utf-8');
         subtitleFiles.push(subPath);
       } catch (err) {
@@ -399,6 +399,46 @@ export class YtGrab {
 
     // Store for subtitle embedding post-processor
     (info as any).__subtitle_files = subtitleFiles;
+  }
+
+  /** Return the first link that yields real subtitles rather than an error page. */
+  private async _fetchSubtitle(urls: string[]): Promise<string> {
+    let failure = 'no links available';
+
+    for (const url of urls) {
+      try {
+        let status: number;
+        let body: string;
+        try {
+          // got-scraping handles TLS fingerprinting
+          const { gotScraping } = await import('got-scraping');
+          const resp = await gotScraping({
+            url,
+            headerGeneratorOptions: {
+              browsers: [{ name: 'chrome', minVersion: 120 }],
+              locales: ['en-US'],
+              operatingSystems: ['windows'],
+            },
+          });
+          status = resp.statusCode;
+          body = resp.body;
+        } catch {
+          // Fallback to Node.js HTTP
+          const resp = await makeRequest(url);
+          status = resp.status;
+          body = resp.text();
+        }
+
+        if (status >= 400) failure = `HTTP Error ${status}`;
+        else if (!body.trim()) failure = 'YouTube returned an empty file';
+        else if (/^\s*<(!doctype )?html/i.test(body)) failure = 'YouTube returned a web page';
+        else return body;
+      } catch (err) {
+        failure = (err as Error).message;
+      }
+    }
+
+    throw new Error(failure);
   }
 
   // --- Thumbnail download ---

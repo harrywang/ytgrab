@@ -8,7 +8,7 @@ A Node.js YouTube video downloader ported from [yt-dlp](https://github.com/yt-dl
 - Download auto-generated and manual subtitles/captions
 - Extract video metadata (title, description, thumbnails, chapters, etc.)
 - N-parameter challenge solver (uses yt-dlp's EJS solver scripts)
-- InnerTube API integration (android_vr, web_safari clients)
+- InnerTube API integration (visionos, web_safari, android_vr fallback clients)
 - Audio extraction with FFmpeg
 - HLS/M3U8 stream downloading
 - Playlist and search support
@@ -18,7 +18,7 @@ A Node.js YouTube video downloader ported from [yt-dlp](https://github.com/yt-dl
 
 - Node.js >= 18
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) installed (for the EJS challenge solver scripts)
-- [FFmpeg](https://ffmpeg.org/) (optional, for audio extraction and format conversion)
+- [FFmpeg](https://ffmpeg.org/) (needed to merge YouTube's separate audio and video, and for audio extraction and format conversion)
 
 ## Installation
 
@@ -131,7 +131,7 @@ ytgrab/
 ## How It Works
 
 1. **Webpage fetch** — Downloads the YouTube watch page to extract the initial player response and player JS URL
-2. **InnerTube API** — Calls YouTube's internal API with `android_vr` and `web_safari` clients to get video formats and captions
+2. **InnerTube API** — Calls YouTube's internal API with `visionos` and `web_safari` clients (`android_vr` as a fallback) to get video formats and captions
 3. **N-parameter solving** — Uses yt-dlp's EJS challenge solver (meriyah + astring) to transform the `n` throttle parameter in format URLs
 4. **Format selection** — Picks the best available format based on user preferences
 5. **Download** — Downloads the video via HTTP with resume support, or HLS fragment downloading
